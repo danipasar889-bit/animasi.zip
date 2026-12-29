@@ -1,0 +1,336 @@
+name: Render ZIP 20 Server Paralel (Direct MP4)
+
+on:
+  workflow_dispatch:
+    inputs:
+      zip_file:
+        description: 'Nama/path file .zip (kosongkan untuk deteksi otomatis)'
+        required: false
+        default: ''
+      composition_id:
+        description: 'ID Komposisi (kosongkan untuk deteksi otomatis)'
+        required: false
+        default: ''
+      crf:
+        description: 'Kualitas video CRF (18 = tinggi, 23 = standar)'
+        required: false
+        default: '18'
+
+permissions:
+  contents: write   # Wajib untuk upload .mp4 langsung ke GitHub Releases
+  actions: write    # Wajib untuk menghapus artifak sementara (part-*) setelah merge
+
+jobs:
+  prepare:
+    name: 1. Ekstrak & Analisis Proyek
+    runs-on: ubuntu-latest
+    outputs:
+      zip_path: ${{ steps.inspect.outputs.zip_path }}
+      project_dir: ${{ steps.inspect.outputs.project_dir }}
+      entry_file: ${{ steps.inspect.outputs.entry_file }}
+      comp_id: ${{ steps.inspect.outputs.comp_id }}
+      total_frames: ${{ steps.inspect.outputs.total_frames }}
+      total_chunks: ${{ steps.inspect.outputs.total_chunks }}
+      chunks_json: ${{ steps.inspect.outputs.chunks_json }}
+      output_name: ${{ steps.inspect.outputs.output_name }}
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install library sistem & Chromium deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq unzip jq file libnss3 libatk1.0-0 libatk-bridge2.0-0 \
+            libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 \
+            libxrandr2 libgbm1 libpango-1.0-0 libcairo2
+          sudo apt-get install -y -qq libasound2t64 || sudo apt-get install -y -qq libasound2 || true
+
+      - name: Ekstrak ZIP, deteksi komposisi & render master audio
+        id: inspect
+        env:
+          INPUT_ZIP: ${{ inputs.zip_file }}
+          USER_COMP: ${{ inputs.composition_id }}
+        run: |
+          set -e
+
+          # 1. Cari file .zip (dari input, ekstensi .zip, atau cek isi file meski tanpa ekstensi .zip)
+          ZIP_PATH=$(printf '%s' "$INPUT_ZIP" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+
+          if [ -z "$ZIP_PATH" ]; then
+            ZIP_PATH=$(find . -type f -iname "*.zip" -not -path "./.git/*" -printf "%T@ %p\n" | sort -nr | head -n 1 | cut -d' ' -f2- | sed 's|^\./||')
+          fi
+
+          if [ -z "$ZIP_PATH" ]; then
+            while IFS= read -r candidate; do
+              [ -z "$candidate" ] && continue
+              if unzip -tq "$candidate" >/dev/null 2>&1; then
+                ZIP_PATH="$candidate"
+                echo "🔎 File ZIP terdeteksi tanpa ekstensi .zip: $ZIP_PATH"
+                break
+              fi
+            done < <(find . -type f -not -path "./.git/*" -not -path "./.github/*" -not -iname "README*" -not -iname "LICENSE*" -not -name ".gitignore" -printf "%T@ %p\n" | sort -nr | cut -d' ' -f2- | sed 's|^\./||')
+          fi
+
+          if [ -z "$ZIP_PATH" ] || [ ! -f "$ZIP_PATH" ]; then
+            echo "❌ Tidak ditemukan arsip ZIP yang valid di repositori."
+            echo "📂 Jenis file yang ada di repositori:"
+            find . -maxdepth 2 -not -path "./.git/*" -not -path "./.github/*" -not -path "." -exec file {} +
+            exit 1
+          fi
+          echo "📦 File ZIP: $ZIP_PATH"
+
+          # 2. Ekstrak & cari folder proyek yang memiliki package.json
+          mkdir -p work_dir
+          unzip -q -o "$ZIP_PATH" -d work_dir
+          PROJECT_DIR=$(find work_dir -name "package.json" -not -path "*/__MACOSX/*" -not -path "*/node_modules/*" -exec dirname {} \; | head -n 1)
+
+          if [ -z "$PROJECT_DIR" ]; then
+            echo "❌ package.json tidak ditemukan di dalam $ZIP_PATH"
+            echo "📂 Isi file setelah diekstrak:"
+            find work_dir -maxdepth 3
+            exit 1
+          fi
+          echo "📁 Folder proyek: $PROJECT_DIR"
+
+          # 3. Install dependensi proyek
+          cd "$PROJECT_DIR"
+          npm ci --no-audit --no-fund 2>/dev/null || npm install --no-audit --no-fund
+          npx remotion browser ensure
+
+          # 4. Deteksi entry point
+          ENTRY=""
+          for f in "src/index.ts" "src/index.tsx" "src/index.js" "src/index.jsx" "index.ts" "index.tsx" "index.js"; do
+            if [ -f "$f" ]; then
+              ENTRY="$f"
+              break
+            fi
+          done
+
+          # 5. Ambil daftar komposisi & total frame
+          npx remotion compositions $ENTRY --gl=swangle > /tmp/comps.txt 2>&1 || true
+
+          node << 'EOF' > /tmp/meta.env
+          const fs = require('fs');
+          const raw = fs.readFileSync('/tmp/comps.txt', 'utf8').replace(/\x1b\[[0-9;]*m/g, '');
+          const matches = [];
+          for (const line of raw.split(/\r?\n/)) {
+            const m = line.trim().match(/^(\S+)\s+(\d+(?:\.\d+)?)\s+(\d+)x(\d+)\s+(\d+)\s+\(/);
+            if (m) matches.push({ id: m[1], frames: parseInt(m[5], 10) });
+          }
+          if (matches.length === 0) {
+            console.error("❌ Gagal mendeteksi komposisi:\n" + raw);
+            process.exit(1);
+          }
+          const req = (process.env.USER_COMP || '').trim();
+          const chosen = req ? matches.find(c => c.id === req) : matches[0];
+          if (!chosen) {
+            console.error(`❌ Komposisi "${req}" tidak ditemukan. Tersedia: ${matches.map(c => c.id).join(', ')}`);
+            process.exit(1);
+          }
+          console.log(`COMP_ID=${chosen.id}`);
+          console.log(`TOTAL_FRAMES=${chosen.frames}`);
+          EOF
+
+          source /tmp/meta.env
+
+          if [ -z "$TOTAL_FRAMES" ] || [ "$TOTAL_FRAMES" -le 0 ]; then
+            echo "❌ Total frame tidak valid: $TOTAL_FRAMES"
+            exit 1
+          fi
+
+          # 6. Render audio utuh sekali saja (mencegah bunyi klik/putus saat merge 20 part)
+          npx remotion render $ENTRY "$COMP_ID" "$GITHUB_WORKSPACE/audio.wav" --codec=wav --gl=swangle || true
+
+          # 7. Hitung jumlah server (maksimal 20, menyesuaikan jika frame < 20)
+          TOTAL_CHUNKS=20
+          if [ "$TOTAL_FRAMES" -lt "$TOTAL_CHUNKS" ]; then
+            TOTAL_CHUNKS="$TOTAL_FRAMES"
+          fi
+          CHUNKS_JSON=$(jq -nc --argjson n "$TOTAL_CHUNKS" '[range(0; $n)]')
+
+          # 8. Buat nama file output bersih dari nama file
+          BASE_NAME=$(basename "$ZIP_PATH" | sed 's/\.[zZ][iI][pP]$//')
+          OUTPUT_NAME=$(echo "$BASE_NAME" | tr ' ' '-' | sed 's/[^a-zA-Z0-9._-]//g; s/-\+/-/g; s/^-//; s/-$//')
+          [ -z "$OUTPUT_NAME" ] && OUTPUT_NAME="hasil-animasi"
+
+          echo "🎬 Komposisi: $COMP_ID | Total Frame: $TOTAL_FRAMES | Server: $TOTAL_CHUNKS | Output: ${OUTPUT_NAME}.mp4"
+
+          {
+            echo "zip_path=$ZIP_PATH"
+            echo "project_dir=$PROJECT_DIR"
+            echo "entry_file=$ENTRY"
+            echo "comp_id=$COMP_ID"
+            echo "total_frames=$TOTAL_FRAMES"
+            echo "total_chunks=$TOTAL_CHUNKS"
+            echo "chunks_json=$CHUNKS_JSON"
+            echo "output_name=$OUTPUT_NAME"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Simpan master audio sementara
+        if: hashFiles('audio.wav') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: audio-track
+          path: audio.wav
+          retention-days: 1
+
+  render-chunks:
+    name: 2. Render Part ${{ matrix.chunk }}
+    needs: prepare
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      max-parallel: 20
+      matrix:
+        chunk: ${{ fromJson(needs.prepare.outputs.chunks_json) }}
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install library sistem & Chromium deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq unzip libnss3 libatk1.0-0 libatk-bridge2.0-0 \
+            libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 \
+            libxrandr2 libgbm1 libpango-1.0-0 libcairo2
+          sudo apt-get install -y -qq libasound2t64 || sudo apt-get install -y -qq libasound2 || true
+
+      - name: Ekstrak ZIP & render potongan video
+        id: render
+        env:
+          ZIP_PATH: ${{ needs.prepare.outputs.zip_path }}
+          PROJECT_DIR: ${{ needs.prepare.outputs.project_dir }}
+          ENTRY: ${{ needs.prepare.outputs.entry_file }}
+          COMP_ID: ${{ needs.prepare.outputs.comp_id }}
+          TOTAL_FRAMES: ${{ needs.prepare.outputs.total_frames }}
+          TOTAL_CHUNKS: ${{ needs.prepare.outputs.total_chunks }}
+          IDX: ${{ matrix.chunk }}
+          CRF: ${{ inputs.crf || '18' }}
+        run: |
+          set -e
+          mkdir -p work_dir
+          unzip -q -o "$ZIP_PATH" -d work_dir
+
+          cd "$PROJECT_DIR"
+          npm ci --no-audit --no-fund 2>/dev/null || npm install --no-audit --no-fund
+          npx remotion browser ensure
+
+          PAD=$(printf "%02d" "$IDX")
+          START=$(( IDX * TOTAL_FRAMES / TOTAL_CHUNKS ))
+          END=$(( (IDX + 1) * TOTAL_FRAMES / TOTAL_CHUNKS - 1 ))
+
+          echo "🚀 Server #$PAD merender frame $START - $END dari $TOTAL_FRAMES frame"
+          npx remotion render $ENTRY "$COMP_ID" \
+            "$GITHUB_WORKSPACE/part-${PAD}.mp4" \
+            --frames="${START}-${END}" \
+            --gl=swangle \
+            --codec=h264 \
+            --pixel-format=yuv420p \
+            --image-format=jpeg \
+            --crf="$CRF" \
+            --concurrency=2 \
+            --muted
+
+          echo "pad=$PAD" >> "$GITHUB_OUTPUT"
+
+      - name: Upload potongan video ke artifak sementara
+        uses: actions/upload-artifact@v4
+        with:
+          name: part-${{ steps.render.outputs.pad }}
+          path: part-*.mp4
+          retention-days: 1
+
+  merge:
+    name: 3. Gabung Video & Rilis Direct MP4
+    needs: [prepare, render-chunks]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+
+      - name: Download 20 potongan video
+        uses: actions/download-artifact@v4
+        with:
+          pattern: part-*
+          path: chunks
+          merge-multiple: true
+
+      - name: Download master audio (jika ada)
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: audio-track
+          path: audio
+
+      - name: Gabungkan semua part menjadi 1 file MP4
+        id: concat
+        env:
+          OUTPUT_NAME: ${{ needs.prepare.outputs.output_name }}
+        run: |
+          set -e
+          [ -z "$OUTPUT_NAME" ] && OUTPUT_NAME="hasil-animasi"
+          FINAL_FILE="${OUTPUT_NAME}.mp4"
+
+          # Urutkan part-00.mp4 s/d part-19.mp4 secara berurutan
+          ls -1 chunks/part-*.mp4 | sort -V | awk '{print "file '\''" $0 "'\''"}' > list.txt
+          cat list.txt
+
+          if [ -s "audio/audio.wav" ]; then
+            echo "🔊 Menggabungkan video + master audio..."
+            ffmpeg -y -f concat -safe 0 -i list.txt -i audio/audio.wav \
+              -c:v copy -c:a aac -b:a 192k -shortest -movflags +faststart \
+              "$FINAL_FILE"
+          else
+            echo "🎬 Menggabungkan video (tanpa audio)..."
+            ffmpeg -y -f concat -safe 0 -i list.txt \
+              -c:v copy -movflags +faststart \
+              "$FINAL_FILE"
+          fi
+
+          ls -lh "$FINAL_FILE"
+          echo "final_file=$FINAL_FILE" >> "$GITHUB_OUTPUT"
+
+      - name: Publikasikan langsung sebagai MP4 (GitHub Releases)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FINAL_FILE: ${{ steps.concat.outputs.final_file }}
+        run: |
+          set -e
+          TAG="render-${GITHUB_RUN_NUMBER}-$(date +%Y%m%d-%H%M%S)"
+
+          gh release create "$TAG" "$FINAL_FILE" \
+            --repo "${{ github.repository }}" \
+            --title "🎬 ${FINAL_FILE} (Run #${GITHUB_RUN_NUMBER})" \
+            --notes "Hasil render otomatis dari 20 server paralel. Klik file .mp4 di bawah untuk mengunduh langsung tanpa .zip."
+
+          DL_URL="https://github.com/${{ github.repository }}/releases/download/${TAG}/${FINAL_FILE}"
+          {
+            echo "## 🎬 Video Siap Unduh (Direct MP4)"
+            echo "Klik tautan di bawah untuk langsung mengunduh file \`.mp4\` tanpa terbungkus \`.zip\`:"
+            echo ""
+            echo "👉 **[Unduh ${FINAL_FILE}](${DL_URL})**"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Hapus semua artifak sementara (part-* & audio)
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts" --jq '.artifacts[].id' | while read -r ID; do
+            [ -n "$ID" ] && gh api -X DELETE "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts/$ID" || true
+          done
