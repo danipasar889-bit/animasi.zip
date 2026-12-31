@@ -27,6 +27,7 @@ jobs:
     outputs:
       zip_path: ${{ steps.inspect.outputs.zip_path }}
       project_dir: ${{ steps.inspect.outputs.project_dir }}
+      sync_mode: ${{ steps.inspect.outputs.sync_mode }}
       entry_file: ${{ steps.inspect.outputs.entry_file }}
       comp_id: ${{ steps.inspect.outputs.comp_id }}
       total_frames: ${{ steps.inspect.outputs.total_frames }}
@@ -59,6 +60,70 @@ jobs:
         run: |
           set -e
 
+          # Fungsi helper untuk menyalin isi ZIP aset/naskah ke proyek Remotion di repo
+          sync_zip_to_project() {
+            local TARGET_ROOT="$1"
+            while IFS= read -r -d '' SRC_FILE; do
+              local BASENAME
+              BASENAME=$(basename "$SRC_FILE")
+
+              # 1. Jika file dengan nama sama sudah ada di proyek repo, timpa di lokasinya
+              local MATCHED=0
+              while IFS= read -r -d '' EXISTING; do
+                cp -f "$SRC_FILE" "$EXISTING"
+                echo "🔁 Timpa: $SRC_FILE -> $EXISTING"
+                MATCHED=1
+              done < <(find "$TARGET_ROOT" -type f -name "$BASENAME" \
+                -not -path "*/node_modules/*" \
+                -not -path "*/.git/*" \
+                -not -path "./work_dir/*" \
+                -not -path "work_dir/*" \
+                -print0)
+
+              # 2. Jika belum ada di repo, salin otomatis sesuai ekstensi file
+              if [ "$MATCHED" -eq 0 ]; then
+                case "$BASENAME" in
+                  *.ts|*.tsx|*.js|*.jsx)
+                    if [ -d "$TARGET_ROOT/src" ]; then
+                      cp -f "$SRC_FILE" "$TARGET_ROOT/src/$BASENAME"
+                      echo "📄 Salin ke src/: $SRC_FILE -> $TARGET_ROOT/src/$BASENAME"
+                    else
+                      cp -f "$SRC_FILE" "$TARGET_ROOT/$BASENAME"
+                      echo "📄 Salin ke root: $SRC_FILE -> $TARGET_ROOT/$BASENAME"
+                    fi
+                    ;;
+                  *.mp3|*.wav|*.m4a|*.ogg|*.png|*.jpg|*.jpeg|*.webp|*.mp4|*.mov|*.svg|*.ttf|*.otf|*.woff|*.woff2)
+                    if [ -d "$TARGET_ROOT/public" ]; then
+                      cp -f "$SRC_FILE" "$TARGET_ROOT/public/$BASENAME"
+                      echo "📄 Salin ke public/: $SRC_FILE -> $TARGET_ROOT/public/$BASENAME"
+                    else
+                      cp -f "$SRC_FILE" "$TARGET_ROOT/$BASENAME"
+                      echo "📄 Salin ke root: $SRC_FILE -> $TARGET_ROOT/$BASENAME"
+                    fi
+                    ;;
+                  *.json|*.txt|*.srt)
+                    if [ -d "$TARGET_ROOT/public" ]; then
+                      cp -f "$SRC_FILE" "$TARGET_ROOT/public/$BASENAME"
+                      echo "📄 Salin ke public/: $SRC_FILE -> $TARGET_ROOT/public/$BASENAME"
+                    fi
+                    if [ -d "$TARGET_ROOT/src" ]; then
+                      cp -f "$SRC_FILE" "$TARGET_ROOT/src/$BASENAME"
+                      echo "📄 Salin ke src/: $SRC_FILE -> $TARGET_ROOT/src/$BASENAME"
+                    fi
+                    if [ ! -d "$TARGET_ROOT/public" ] && [ ! -d "$TARGET_ROOT/src" ]; then
+                      cp -f "$SRC_FILE" "$TARGET_ROOT/$BASENAME"
+                      echo "📄 Salin ke root: $SRC_FILE -> $TARGET_ROOT/$BASENAME"
+                    fi
+                    ;;
+                  *)
+                    cp -f "$SRC_FILE" "$TARGET_ROOT/$BASENAME"
+                    echo "📄 Salin ke root: $SRC_FILE -> $TARGET_ROOT/$BASENAME"
+                    ;;
+                esac
+              fi
+            done < <(find work_dir -type f -not -path "*/__MACOSX/*" -not -name ".DS_Store" -print0)
+          }
+
           # 1. Cari file .zip (dari input, ekstensi .zip, atau cek isi file meski tanpa ekstensi .zip)
           ZIP_PATH=$(printf '%s' "$INPUT_ZIP" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
 
@@ -85,18 +150,31 @@ jobs:
           fi
           echo "📦 File ZIP: $ZIP_PATH"
 
-          # 2. Ekstrak & cari folder proyek yang memiliki package.json
+          # 2. Ekstrak & tentukan mode proyek (ZIP proyek utuh vs ZIP aset/naskah)
           mkdir -p work_dir
           unzip -q -o "$ZIP_PATH" -d work_dir
           PROJECT_DIR=$(find work_dir -name "package.json" -not -path "*/__MACOSX/*" -not -path "*/node_modules/*" -exec dirname {} \; | head -n 1)
+          SYNC_MODE="zip-project"
 
           if [ -z "$PROJECT_DIR" ]; then
-            echo "❌ package.json tidak ditemukan di dalam $ZIP_PATH"
-            echo "📂 Isi file setelah diekstrak:"
-            find work_dir -maxdepth 3
-            exit 1
+            echo "ℹ️ package.json tidak ditemukan di dalam $ZIP_PATH, mencari proyek Remotion di repositori..."
+            REPO_PROJECT_DIR=$(find . -name "package.json" -not -path "./work_dir/*" -not -path "work_dir/*" -not -path "./.git/*" -not -path "*/node_modules/*" -exec dirname {} \; | head -n 1 | sed 's|^\./||')
+
+            if [ -z "$REPO_PROJECT_DIR" ]; then
+              echo "❌ package.json tidak ditemukan baik di dalam $ZIP_PATH maupun di repositori."
+              echo "📂 Isi file setelah diekstrak:"
+              find work_dir -maxdepth 3
+              echo "💡 Pastikan template proyek Remotion (package.json, src/, dll.) ada di dalam ZIP atau di repositori."
+              exit 1
+            fi
+
+            PROJECT_DIR="$REPO_PROJECT_DIR"
+            SYNC_MODE="overlay-repo"
+            echo "📁 Mode overlay: menggunakan proyek repo di '$PROJECT_DIR' dan menyalin isi ZIP..."
+            sync_zip_to_project "$PROJECT_DIR"
+          else
+            echo "📁 Mode ZIP utuh: folder proyek ditemukan di '$PROJECT_DIR'"
           fi
-          echo "📁 Folder proyek: $PROJECT_DIR"
 
           # 3. Install dependensi proyek
           cd "$PROJECT_DIR"
@@ -113,7 +191,7 @@ jobs:
           done
 
           # 5. Ambil daftar komposisi & total frame
-          npx remotion compositions $ENTRY --gl=swangle > /tmp/comps.txt 2>&1 || true
+          npx remotion compositions ${ENTRY:+"$ENTRY"} --gl=swangle > /tmp/comps.txt 2>&1 || true
 
           node << 'EOF' > /tmp/meta.env
           const fs = require('fs');
@@ -145,7 +223,7 @@ jobs:
           fi
 
           # 6. Render audio utuh sekali saja (mencegah bunyi klik/putus saat merge 20 part)
-          npx remotion render $ENTRY "$COMP_ID" "$GITHUB_WORKSPACE/audio.wav" --codec=wav --gl=swangle || true
+          npx remotion render ${ENTRY:+"$ENTRY"} "$COMP_ID" "$GITHUB_WORKSPACE/audio.wav" --codec=wav --gl=swangle || true
 
           # 7. Hitung jumlah server (maksimal 20, menyesuaikan jika frame < 20)
           TOTAL_CHUNKS=20
@@ -159,11 +237,12 @@ jobs:
           OUTPUT_NAME=$(echo "$BASE_NAME" | tr ' ' '-' | sed 's/[^a-zA-Z0-9._-]//g; s/-\+/-/g; s/^-//; s/-$//')
           [ -z "$OUTPUT_NAME" ] && OUTPUT_NAME="hasil-animasi"
 
-          echo "🎬 Komposisi: $COMP_ID | Total Frame: $TOTAL_FRAMES | Server: $TOTAL_CHUNKS | Output: ${OUTPUT_NAME}.mp4"
+          echo "🎬 Komposisi: $COMP_ID | Mode: $SYNC_MODE | Total Frame: $TOTAL_FRAMES | Server: $TOTAL_CHUNKS | Output: ${OUTPUT_NAME}.mp4"
 
           {
             echo "zip_path=$ZIP_PATH"
             echo "project_dir=$PROJECT_DIR"
+            echo "sync_mode=$SYNC_MODE"
             echo "entry_file=$ENTRY"
             echo "comp_id=$COMP_ID"
             echo "total_frames=$TOTAL_FRAMES"
@@ -212,6 +291,7 @@ jobs:
         env:
           ZIP_PATH: ${{ needs.prepare.outputs.zip_path }}
           PROJECT_DIR: ${{ needs.prepare.outputs.project_dir }}
+          SYNC_MODE: ${{ needs.prepare.outputs.sync_mode }}
           ENTRY: ${{ needs.prepare.outputs.entry_file }}
           COMP_ID: ${{ needs.prepare.outputs.comp_id }}
           TOTAL_FRAMES: ${{ needs.prepare.outputs.total_frames }}
@@ -220,8 +300,63 @@ jobs:
           CRF: ${{ inputs.crf || '18' }}
         run: |
           set -e
+
+          sync_zip_to_project() {
+            local TARGET_ROOT="$1"
+            while IFS= read -r -d '' SRC_FILE; do
+              local BASENAME
+              BASENAME=$(basename "$SRC_FILE")
+
+              local MATCHED=0
+              while IFS= read -r -d '' EXISTING; do
+                cp -f "$SRC_FILE" "$EXISTING"
+                echo "🔁 Timpa: $SRC_FILE -> $EXISTING"
+                MATCHED=1
+              done < <(find "$TARGET_ROOT" -type f -name "$BASENAME" \
+                -not -path "*/node_modules/*" \
+                -not -path "*/.git/*" \
+                -not -path "./work_dir/*" \
+                -not -path "work_dir/*" \
+                -print0)
+
+              if [ "$MATCHED" -eq 0 ]; then
+                case "$BASENAME" in
+                  *.ts|*.tsx|*.js|*.jsx)
+                    if [ -d "$TARGET_ROOT/src" ]; then
+                      cp -f "$SRC_FILE" "$TARGET_ROOT/src/$BASENAME"
+                    else
+                      cp -f "$SRC_FILE" "$TARGET_ROOT/$BASENAME"
+                    fi
+                    ;;
+                  *.mp3|*.wav|*.m4a|*.ogg|*.png|*.jpg|*.jpeg|*.webp|*.mp4|*.mov|*.svg|*.ttf|*.otf|*.woff|*.woff2)
+                    if [ -d "$TARGET_ROOT/public" ]; then
+                      cp -f "$SRC_FILE" "$TARGET_ROOT/public/$BASENAME"
+                    else
+                      cp -f "$SRC_FILE" "$TARGET_ROOT/$BASENAME"
+                    fi
+                    ;;
+                  *.json|*.txt|*.srt)
+                    [ -d "$TARGET_ROOT/public" ] && cp -f "$SRC_FILE" "$TARGET_ROOT/public/$BASENAME"
+                    [ -d "$TARGET_ROOT/src" ] && cp -f "$SRC_FILE" "$TARGET_ROOT/src/$BASENAME"
+                    if [ ! -d "$TARGET_ROOT/public" ] && [ ! -d "$TARGET_ROOT/src" ]; then
+                      cp -f "$SRC_FILE" "$TARGET_ROOT/$BASENAME"
+                    fi
+                    ;;
+                  *)
+                    cp -f "$SRC_FILE" "$TARGET_ROOT/$BASENAME"
+                    ;;
+                esac
+              fi
+            done < <(find work_dir -type f -not -path "*/__MACOSX/*" -not -name ".DS_Store" -print0)
+          }
+
           mkdir -p work_dir
           unzip -q -o "$ZIP_PATH" -d work_dir
+
+          if [ "$SYNC_MODE" = "overlay-repo" ]; then
+            echo "📁 Mode overlay: menyalin isi ZIP ke '$PROJECT_DIR'..."
+            sync_zip_to_project "$PROJECT_DIR"
+          fi
 
           cd "$PROJECT_DIR"
           npm ci --no-audit --no-fund 2>/dev/null || npm install --no-audit --no-fund
@@ -232,7 +367,7 @@ jobs:
           END=$(( (IDX + 1) * TOTAL_FRAMES / TOTAL_CHUNKS - 1 ))
 
           echo "🚀 Server #$PAD merender frame $START - $END dari $TOTAL_FRAMES frame"
-          npx remotion render $ENTRY "$COMP_ID" \
+          npx remotion render ${ENTRY:+"$ENTRY"} "$COMP_ID" \
             "$GITHUB_WORKSPACE/part-${PAD}.mp4" \
             --frames="${START}-${END}" \
             --gl=swangle \
